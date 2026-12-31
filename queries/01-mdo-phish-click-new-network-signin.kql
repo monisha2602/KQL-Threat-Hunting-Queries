@@ -1,0 +1,48 @@
+// TITLE: Phishing click followed by sign-in from a new network
+// PURPOSE: Find possible AiTM token theft or credential phishing after a user clicks a link.
+// MITRE: T1566.002, T1557, T1078.004
+// DATA SOURCES: EmailEvents, EmailPostDeliveryEvents, UrlClickEvents, SigninLogs
+// FALSE POSITIVES: VPN use, travel, mobile data, new users with no baseline
+// TUNING: Exclude corporate VPN ASNs; adjust Window; prioritise medium/high sign-in risk
+// RESPONSE:
+//   1. Confirm the URL is malicious and the sign-in was not the user
+//   2. Revoke sessions, reset the password, review MFA methods
+//   3. Check inbox rules, OAuth consents and sent mail
+//   4. Purge the email and find other users who clicked
+
+let Lookback = 7d;   // One place to change the hunting period
+let Window = 2h;     // Stolen credentials are often used soon after the click
+// Messages delivered as phish, plus messages only identified as phish later
+let PhishMail = union
+    (EmailEvents
+    | where Timestamp > ago(Lookback)   // Filter time first to reduce data scanned
+    | where ThreatTypes has "Phish" and DeliveryAction == "Delivered"   // Only mail users could open
+    | project NetworkMessageId),
+    (EmailPostDeliveryEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "Phish ZAP"   // Catches phish missed at delivery
+    | project NetworkMessageId)
+    | distinct NetworkMessageId;   // One row per message
+let Clicks = UrlClickEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "ClickAllowed" or IsClickedThrough == true   // Ignore clicks that were stopped
+    | where NetworkMessageId in (PhishMail)   // Tie the click to a known phish
+    | project ClickTime = Timestamp, Upn = tolower(AccountUpn), Url, ClickIP = IPAddress;   // Lowercase so joins match
+// Networks each user signed in from before the hunting period
+let KnownNetworks = SigninLogs
+    | where TimeGenerated between (ago(30d) .. ago(Lookback))   // Keeps suspect activity out of the baseline
+    | where ResultType == "0"   // 0 means success
+    | distinct Upn = tolower(UserPrincipalName), ASN = tostring(AutonomousSystemNumber);   // ASN is steadier than IP
+SigninLogs
+| where TimeGenerated > ago(Lookback)
+| where ResultType == "0"   // A successful sign-in suggests real compromise
+| project SignInTime = TimeGenerated, Upn = tolower(UserPrincipalName),
+    SignInIP = IPAddress, ASN = tostring(AutonomousSystemNumber),
+    Location, AppDisplayName, RiskLevelDuringSignIn
+| join kind=inner Clicks on Upn   // Keep only users who clicked
+| where SignInTime between (ClickTime .. (ClickTime + Window))   // Sign-in must follow the click
+| where SignInIP != ClickIP   // The user's own IP is less suspicious
+| join kind=leftanti KnownNetworks on Upn, ASN   // Remove networks the user normally uses
+| summarize arg_min(SignInTime, *) by Upn, SignInIP   // First sign-in per user and IP cuts duplicates
+| project SignInTime, ClickTime, Upn, Url, ClickIP, SignInIP, ASN,
+    Location, AppDisplayName, RiskLevelDuringSignIn   // Fields needed for triage

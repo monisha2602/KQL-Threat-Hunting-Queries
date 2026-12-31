@@ -1,0 +1,25 @@
+// TITLE: OAuth consent with multiple risky permissions
+// PURPOSE: Find consent phishing, where an app gains access without stealing a password.
+// MITRE: T1528
+// DATA SOURCES: AuditLogs (Entra ID)
+// FALSE POSITIVES: Approved mail clients, CRM, backup and productivity apps
+// TUNING: Exclude approved apps by ID, not name; lower to 1 scope for wider hunting
+// RESPONSE:
+//   1. Check the app's publisher, permissions and other users
+//   2. Disable the app and revoke its grants if malicious
+//   3. Revoke user sessions and review what the app accessed
+//   4. Restrict user consent and enable admin approval
+
+AuditLogs
+| where TimeGenerated > ago(14d)   // Consent is infrequent, so look back further
+| where OperationName == "Consent to application" and Result =~ "success"   // Only access actually granted
+| extend Actor = tostring(InitiatedBy.user.userPrincipalName),   // Who approved it
+    ActorIP = tostring(InitiatedBy.user.ipAddress),
+    AppName = tostring(TargetResources[0].displayName),   // Names can be faked
+    ServicePrincipalId = tostring(TargetResources[0].id)   // The ID is reliable
+| mv-expand Prop = TargetResources[0].modifiedProperties   // One row per changed property
+| where tostring(Prop.displayName) == "ConsentAction.Permissions"   // Keep only the permission details
+| extend Scopes = extract_all(@"(Mail\.ReadWrite|Mail\.Read|Mail\.Send|Files\.ReadWrite\.All|Files\.Read\.All|Directory\.ReadWrite\.All|MailboxSettings\.ReadWrite|offline_access)", tostring(Prop.newValue))   // Pull out high-impact scopes
+| extend RiskyScopes = set_union(Scopes, dynamic([]))   // Removes duplicates
+| where array_length(RiskyScopes) >= 2   // Combinations are riskier, e.g. Mail.Read + offline_access
+| project TimeGenerated, Actor, ActorIP, AppName, ServicePrincipalId, RiskyScopes

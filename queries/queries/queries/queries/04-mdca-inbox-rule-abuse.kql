@@ -1,0 +1,31 @@
+// TITLE: Scored suspicious inbox rule
+// PURPOSE: Find rules that forward, delete or hide mail after a mailbox compromise.
+// MITRE: T1564.008, T1114.003
+// DATA SOURCES: CloudAppEvents (Defender for Cloud Apps)
+// FALSE POSITIVES: Personal mail sorting, assistants, shared mailbox workflows
+// TUNING: Exclude approved forwarding targets; adjust weights; add local-language keywords
+// RESPONSE:
+//   1. Confirm with the user through another channel
+//   2. Export the rule as evidence, then remove it
+//   3. Revoke sessions, reset the password, review MFA methods
+//   4. Review sign-ins and sent mail; alert finance if payment fraud is possible
+
+CloudAppEvents
+| where Timestamp > ago(7d)
+| where ActionType in ("New-InboxRule", "Set-InboxRule")   // Attackers may also edit existing rules
+| extend Raw = todynamic(RawEventData)   // Lets us read the nested JSON
+| mv-apply P = Raw.Parameters on (
+    summarize Rule = make_bag(bag_pack(tostring(P.Name), tostring(P.Value)))   // Name/value list becomes one object
+)
+| extend Folder = tostring(Rule.MoveToFolder),
+    Keywords = strcat(tostring(Rule.SubjectContainsWords), " ", tostring(Rule.SubjectOrBodyContainsWords)),   // Words the rule looks for
+    ForwardTarget = strcat(tostring(Rule.ForwardTo), tostring(Rule.RedirectTo), tostring(Rule.ForwardAsAttachmentTo))   // Covers all three forwarding methods
+| extend Forwards = isnotempty(ForwardTarget),   // Possible data theft
+    Deletes = tostring(Rule.DeleteMessage) =~ "True",   // Hides replies and warnings
+    HidesMail = Folder has_any ("RSS", "Archive", "Conversation History", "Junk"),   // Folders users rarely check
+    FinanceTerms = Keywords has_any ("invoice", "payment", "bank", "payroll", "wire")   // Common BEC themes
+| extend Score = 3 * toint(Forwards) + 2 * toint(Deletes) + 2 * toint(HidesMail) + 2 * toint(FinanceTerms)   // Forwarding weighs most
+| where Score >= 3   // Needs forwarding, or two weaker signals
+| project Timestamp, User = tostring(Raw.UserId), ActionType, IPAddress, CountryCode,
+    RuleName = tostring(Rule.Name), ForwardTarget, Folder, Keywords, Score
+| order by Score desc   // Riskiest first

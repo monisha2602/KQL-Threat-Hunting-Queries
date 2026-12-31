@@ -1,0 +1,32 @@
+// TITLE: Office app spawns a script tool that connects to the internet
+// PURPOSE: Find malicious documents that launch script tools and contact external hosts.
+// MITRE: T1204.002, T1059, T1218
+// DATA SOURCES: DeviceProcessEvents, DeviceNetworkEvents
+// FALSE POSITIVES: Office add-ins, finance macros, IT automation
+// TUNING: Exclude verified command lines, not whole tools such as powershell.exe
+// RESPONSE:
+//   1. Review the command line, source document and remote destination
+//   2. Isolate the device if malicious
+//   3. Collect the file, block the IOCs, check for persistence
+//   4. Hunt for the same hash, URL and command line elsewhere
+
+let Lookback = 7d;
+let OfficeApps = dynamic(["winword.exe","excel.exe","powerpnt.exe","outlook.exe","onenote.exe"]);   // Common phishing document apps
+let ScriptTools = dynamic(["powershell.exe","pwsh.exe","cmd.exe","wscript.exe","cscript.exe","mshta.exe","rundll32.exe","regsvr32.exe"]);   // Built-in tools attackers abuse
+DeviceProcessEvents
+| where Timestamp > ago(Lookback)
+| where InitiatingProcessFileName in~ (OfficeApps) and FileName in~ (ScriptTools)   // in~ ignores case
+| project ProcessTime = Timestamp, DeviceId, DeviceName, AccountName,
+    Parent = InitiatingProcessFileName, Child = FileName,
+    CommandLine = ProcessCommandLine, ProcessId, ProcessCreationTime   // Keep the join keys and evidence
+| join kind=inner (
+    DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "ConnectionSuccess" and RemoteIPType == "Public"   // Ignore failed and internal traffic
+    | project NetTime = Timestamp, DeviceId, ProcessId = InitiatingProcessId,
+        ProcessCreationTime = InitiatingProcessCreationTime, RemoteIP, RemoteUrl   // Rename so join keys match
+) on DeviceId, ProcessId, ProcessCreationTime   // Windows reuses PIDs, so creation time is needed too
+| where NetTime between (ProcessTime .. (ProcessTime + 10m))   // Focus on early download or C2 traffic
+| summarize FirstConnection = min(NetTime), RemoteIPs = make_set(RemoteIP, 20),
+    RemoteUrls = make_set(RemoteUrl, 20)
+    by ProcessTime, DeviceName, AccountName, Parent, Child, CommandLine   // One row per suspicious process
